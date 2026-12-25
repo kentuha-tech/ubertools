@@ -10924,6 +10924,12 @@ function frameUpdate.inputAndMovement()
 
         if captureSawKey and not anyDown then
             local bind = {}
+            -- Правый Alt на раскладках с AltGr (например, украинской) Windows
+            -- передаёт вместе с «фантомным» левым Ctrl. Убираем его из сочетания.
+            if captureKeys[0xA5] then
+                captureKeys[0xA2] = nil
+                if not captureKeys[0xA3] then captureKeys[0x11] = nil end
+            end
             -- Windows reports generic modifier VKs together with side-specific VKs.
             -- Keep only the side-specific key when both are present (Alt + Left Alt, etc.).
             local hasLeftAlt, hasRightAlt = captureKeys[0xA4], captureKeys[0xA5]
