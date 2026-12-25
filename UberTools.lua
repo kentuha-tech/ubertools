@@ -1371,6 +1371,7 @@ if cfg.main.carInfoKey == '18+48' then keys.carInfo = {} end -- убрать с�
 local keyPressedState = {}
 keyPressedState.blockedUntilRelease = {}
 local capture = nil
+local captureIgnoreUntilRelease = false
 
 -- [CORE / INPUT / ACTIVATION CONDITIONS] Индивидуальные ограничения для каждого бинда.
 -- По умолчанию блокируем активацию в чате и диалоге; проверка курсора выключена.
@@ -1406,6 +1407,7 @@ ffi.cdef[[
     typedef struct { long x; long y; } UT_CURSOR_POINT;
     typedef struct { unsigned int cbSize; unsigned int flags; void* hCursor; UT_CURSOR_POINT pos; } UT_CURSORINFO;
     int __stdcall UT_GetCursorInfo(UT_CURSORINFO* info) __asm__("GetCursorInfo");
+    short __stdcall UT_GetAsyncKeyState(int vKey) __asm__("GetAsyncKeyState");
 ]]
 
 -- Окна UberTools, которые должны закрываться своей же клавишей, несмотря на курсор.
@@ -1455,10 +1457,22 @@ end
 ui.godStatusBuffer = imgui.new.char[128](tostring(cfg.main.godStatusText or 'GM CAR ВКЛЮЧЕН'))
 ui.godShowStatus = imgui.new.bool(cfg.main.showGodStatus ~= false)
 ui.godStatusActiveNow = false
+-- Единый опрос клавиш и трёх основных кнопок мыши.
+-- GetAsyncKeyState нужен для VK_LBUTTON/RBUTTON/MBUTTON: isKeyDown в MoonLoader
+-- не во всех сборках возвращает состояние мыши.
+local function inputKeyDown(key)
+    if key == 0x01 or key == 0x02 or key == 0x04 then
+        return bit.band(tonumber(ffi.C.UT_GetAsyncKeyState(key)) or 0, 0x8000) ~= 0
+    end
+    return isKeyDown(key)
+end
+
 local function keybindDown(id)
     local bind = keys[id]
     if not bind or #bind == 0 then return false end
-    for _, key in ipairs(bind) do if not isKeyDown(key) then return false end end
+    for _, key in ipairs(bind) do
+        if not inputKeyDown(key) then return false end
+    end
     return true
 end
 
@@ -2725,6 +2739,17 @@ end)()
 capture = nil
 local captureKeys = {}
 local captureSawKey = false
+-- ImGui считает отпускание ЛКМ щелчком по кнопке под курсором. Если ЛКМ входит
+-- в набираемое сочетание, такой щелчок не должен запускать захват заново.
+keyPressedState.captureClickAllowed = function()
+    if os.clock() < (keyPressedState.captureClickBlockedUntil or 0) then return false end
+    if capture and captureKeys[0x01] then
+        for key in pairs(captureKeys) do
+            if key ~= 0x01 then return false end
+        end
+    end
+    return true
+end
 local antiCarskillMode = cfg.main.antiCarskill or 0
 local godActive = false
 local flatTiresActive = false
@@ -2760,6 +2785,12 @@ ui.mainWallHackActive = false
 
 -- [CORE / SHARED INPUT] Общие названия клавиш и состояние персонажа/автомобиля.
 local function keyName(key)
+    local mouseNames = {
+        [0x01] = 'ЛКМ',
+        [0x02] = 'ПКМ',
+        [0x04] = 'СКМ'
+    }
+    if mouseNames[key] then return mouseNames[key] end
     local name = vkeys.key_names[key]
 
     -- Некоторые версии vkeys возвращают таблицу вариантов для клавиш со знаками.
@@ -3346,6 +3377,7 @@ local heliAutopilot = (function()
     return {
         start = start,
         stop = stop,
+        isActive = function() return active end,
         update = update,
         setSpeed = setSpeed,
         toggleLines = toggleLines,
@@ -4507,18 +4539,22 @@ local function keyButton(label, id)
 
     -- Клавиша открытия меню: без кнопки «Сброс», только назначение клавиши.
     if id == 'menu' then
-        if imgui.Button(label .. ': ' .. shown, imgui.ImVec2(-1, 30)) then
+        if imgui.Button(label .. ': ' .. shown, imgui.ImVec2(-1, 30))
+            and keyPressedState.captureClickAllowed() then
             capture = id
             captureKeys, captureSawKey = {}, false
+            captureIgnoreUntilRelease = true
         end
         return
     end
 
     -- Назначение и очистка разделены на разные кнопки. Так очистка не зависит
     -- от того, сможет ли глобальный опрос клавиш поймать нажатие ЛКМ.
-    if imgui.Button(label .. ': ' .. shown, imgui.ImVec2(-100, 30)) then
+    if imgui.Button(label .. ': ' .. shown, imgui.ImVec2(-100, 30))
+        and keyPressedState.captureClickAllowed() then
         capture = id
         captureKeys, captureSawKey = {}, false
+        captureIgnoreUntilRelease = true
     end
     imgui.SameLine()
     if imgui.Button('Сброс##' .. id, imgui.ImVec2(92, 30)) then
@@ -4527,6 +4563,7 @@ local function keyButton(label, id)
         syncConfig()
         if capture == id then
             capture, captureKeys, captureSawKey = nil, {}, false
+            captureIgnoreUntilRelease = false
         end
     end
 end
@@ -6232,6 +6269,9 @@ local cc = (function(show)
         fonts = {}
     end
 
+    M.toggleChase = toggleChase
+    function M.isChase() return cfg.main.chaseMode end
+
     return M
 end)(ui.show)
 
@@ -6903,7 +6943,8 @@ local mouseMacros = (function()
         local names = {}
         for _, key in ipairs(keys[id] or {}) do names[#names + 1] = keyName(key) end
         local shown = capture == id and 'Нажми сочетание...' or (#names > 0 and table.concat(names, '+') or 'не назначена')
-        if imgui.Button('Клавиша макроса: ' .. shown, imgui.ImVec2(-1, 30)) then
+        if imgui.Button('Клавиша макроса: ' .. shown, imgui.ImVec2(-1, 30))
+            and keyPressedState.captureClickAllowed() then
             capture = id
             captureKeys, captureSawKey = {}, false
         end
@@ -8758,29 +8799,29 @@ addons.delStream = (function()
 end)()
 
 -- [UI / MAIN MENU / LIVE ACTIVATION]
--- Дополнительная активация разрешена только если основная галочка функции
--- включена в её настройках. Это тот же общий допуск, который используют бинды.
+-- Галочка в главном меню:
+--  * клавиша не назначена («только через меню») — переключает функцию напрямую;
+--  * клавиша назначена, но функция не разрешена в настройках — переключать нельзя;
+--  * клавиша назначена и функция разрешена — переключает её состояние.
 function isMainFunctionAllowed(id)
-    if id == 'air' then return ui.air[0]
-    elseif id == 'wall' then return ui.wallhack[0]
-    elseif id == 'clickwarp' then return ui.clickWarp[0]
-    elseif id == 'speed' then return ui.speedHack[0]
-    elseif id == 'collision' then return ui.noCollisionCar[0]
-    elseif id == 'protection' then return ui.god[0]
-    elseif id == 'engine' then return ui.engineOff[0]
-    elseif id == 'flattires' then return ui.flatTires[0]
-    elseif id == 'flip' then return ui.activeFlip[0]
-    elseif id == 'softflip' then return true -- ui.carFlip является самим переключателем функции
-    elseif id == 'jump' then return ui.jump[0]
-    elseif id == 'ramp' then return ui.ramp[0]
-    elseif id == 'quickexit' then return ui.quickExit[0]
-    elseif id == 'cutbrake' then return ui.cutBrake[0]
-    elseif id == 'carinfo' then return ui.carInfo[0]
-    elseif id == 'noprops' then return ui.noProps[0]
-    elseif id == 'fisheye' then return ui.fishEye[0]
-    elseif id == 'autobreak' then return addons.autoBreak.menuToggle[0]
-    end
-    return false
+    -- {разрешающая галочка настроек, имя бинда}
+    local locks = {
+        air = {ui.air, 'air'}, wall = {ui.wallhack, 'wallhack'},
+        clickwarp = {ui.clickWarp, 'clickWarp'}, collision = {ui.noCollisionCar, 'noCollisionCar'},
+        protection = {ui.god, 'god'}, engine = {ui.engineOff, 'engineOff'},
+        flattires = {ui.flatTires, 'flatTires'}, flip = {ui.activeFlip, 'activeFlip'},
+        jump = {ui.jump, 'jump'}, ramp = {ui.ramp, 'ramp'},
+        quickexit = {ui.quickExit, 'quickExit'}, cutbrake = {ui.cutBrake, 'cutBrake'},
+        camera = {ui.cameraLock, 'cameraLock'}, carinfo = {ui.carInfo, 'carInfo'},
+        reload = {ui.reloadWeapon, 'reload'}, scoreboard = {ui.scoreboardEnabled, 'scoreboard'},
+        clearstand = {ui.clearStand, 'clearStand'}, clearvehicle = {ui.clearVehicle, 'clearVehicle'}
+    }
+    local lock = locks[id]
+    if not lock or lock[1][0] then return true end
+    -- У Scoreboard способ управления выбирается отдельным списком режимов.
+    if id == 'scoreboard' then return ui.scoreboardMode[0] ~= 1 end
+    local bind = keys[lock[2]]
+    return not bind or #bind == 0
 end
 
 function getMainFunctionActive(id)
@@ -8788,32 +8829,52 @@ function getMainFunctionActive(id)
     if id == 'air' then return airBrake.active
     elseif id == 'wall' then return wallhackEnabled
     elseif id == 'clickwarp' then return clickWarp.isActive()
-    elseif id == 'speed' then return ui.mainSpeedHackActive or ((not keys.speedHack or #keys.speedHack == 0) and ui.speedHack[0]) or (keys.speedHack and #keys.speedHack > 0 and keybindActivationDown('speedHack'))
-    elseif id == 'collision' then return ui.noCollisionActiveNow
+    elseif id == 'collision' then
+        -- Пешком коллизию отключать не у чего, поэтому показываем саму настройку.
+        if not currentCar() then
+            return ui.mainNoCollisionActive or (ui.noCollisionCar[0] and (not keys.noCollisionCar or #keys.noCollisionCar == 0))
+        end
+        return ui.noCollisionActiveNow
     elseif id == 'protection' then return godActive
     elseif id == 'engine' then return engineOffActive
     elseif id == 'flattires' then return flatTiresActive
-    elseif id == 'flip' or id == 'jump' or id == 'ramp' or id == 'quickexit' or id == 'cutbrake' then return false
     elseif id == 'softflip' then return ui.carFlip[0]
     elseif id == 'carinfo' then return addons.carInfo.isShown()
     elseif id == 'noprops' then return ui.noProps[0]
     elseif id == 'fisheye' then return fishEyeEnabled
     elseif id == 'autobreak' then return addons.autoBreak.isEnabled()
+    elseif id == 'camera' then return cameraLockMode ~= 0
+    elseif id == 'autopilot' then return heliAutopilot.isActive()
+    elseif id == 'copchase' then return cc.isChase()
+    elseif id == 'delstream' then return ui.delStream[0]
+    elseif id == 'scoreboard' then return scoreboard.isOpen()
+    elseif id == 'minigameclicker' then return ui.clicker[0]
+    elseif id == 'shooting' then return shooting.aim[0]
+    elseif id == 'rapidfire' then return ui.rapidFire[0]
+    elseif id == 'reload' then return ui.reloadWeapon[0] and not ui.reloadPaused
     end
+    -- Разовые действия (флип, прыжок и т. п.) отмеченными не остаются.
     return false
+end
+
+local function mainFunctionDenied()
+    sampAddChatMessage(cp('[UberTools] Сначала разрешите функцию в её настройках.'), 0xFF8BE9FD)
 end
 
 function setMainFunctionActive(id, active)
     active = not not active
-    -- Не позволяем дополнительной галочке обходить основную галочку
-    -- допуска в настройках конкретной функции.
-    if not isMainFunctionAllowed(id) then
-        if ui.mainFunctionToggles and ui.mainFunctionToggles[id] then
-            ui.mainFunctionToggles[id][0] = false
-        end
-        sampAddChatMessage(cp('[UberTools] Сначала включите функцию в её настройках.'), 0xFF8BE9FD)
+    -- Clear Anim: пешком и в транспорте у него разные настройки и клавиши.
+    if id == 'clearanim' then
+        local part = isCharInAnyCar(PLAYER_PED) and 'clearvehicle' or 'clearstand'
+        if not isMainFunctionAllowed(part) then return mainFunctionDenied() end
+        clearCharTasksImmediately(PLAYER_PED)
+        setPlayerControl(PLAYER_HANDLE, true)
+        freezeCharPosition(PLAYER_PED, false)
+        restoreCameraJumpcut()
+        clearFreezeToggle = false
         return
     end
+    if not isMainFunctionAllowed(id) then return mainFunctionDenied() end
     local car = currentCar()
     if id == 'air' then
         if active or not keys.air or #keys.air == 0 then ui.air[0] = active end
@@ -8826,12 +8887,10 @@ function setMainFunctionActive(id, active)
     elseif id == 'clickwarp' then
         if active or not keys.clickWarp or #keys.clickWarp == 0 then ui.clickWarp[0] = active end
         clickWarp.setActive(active)
-    elseif id == 'speed' then
-        if active or not keys.speedHack or #keys.speedHack == 0 then ui.speedHack[0] = active end
-        ui.mainSpeedHackActive = active
     elseif id == 'collision' then
         if active or not keys.noCollisionCar or #keys.noCollisionCar == 0 then ui.noCollisionCar[0] = active end
         ui.mainNoCollisionActive = active
+        if not active then noCollisionToggleActive = false end
         if not active and noCollisionTarget then
             if doesVehicleExist(noCollisionTarget) then setCarCollision(noCollisionTarget, true) end
             noCollisionTarget = nil
@@ -8878,6 +8937,48 @@ function setMainFunctionActive(id, active)
         setFishEyeEnabled(active)
     elseif id == 'autobreak' then
         addons.autoBreak.setEnabled(active)
+    elseif id == 'camera' then
+        if active and not car then
+            sampAddChatMessage(cp('[UberTools] Камера Lock работает только в транспорте.'), 0xFF8BE9FD)
+        elseif active then
+            ui.cameraLock[0] = true
+            cameraLockVehicle, cameraLockMode = car, 2
+            attachCameraToVehicle(car, 0.0, -27.0, 8.0)
+        else
+            if cameraLockMode ~= 0 then restoreCamera() end
+            cameraLockMode, cameraLockVehicle = 0, nil
+        end
+    elseif id == 'autopilot' then
+        if active then heliAutopilot.start() else heliAutopilot.stop() end
+    elseif id == 'onehit' then
+        applyOneHitObjectPatch()
+    elseif id == 'copchase' then
+        if cc.isChase() ~= active then cc.toggleChase() end
+    elseif id == 'delstream' then
+        if ui.delStream[0] ~= active then addons.delStream.toggle() end
+    elseif id == 'scoreboard' then
+        if active then ui.scoreboardEnabled[0] = true end
+        if not active then
+            scoreboard.close()
+        elseif not scoreboard.toggle(true) then
+            sampAddChatMessage(cp('[UberTools] Новый таб отключён командой /sbtab.'), 0xFF8BE9FD)
+        end
+    elseif id == 'ikick' then
+        addons.intentionalKick.trigger()
+    elseif id == 'crashme' then
+        addons.crashMe.crash()
+    elseif id == 'minigameclicker' then
+        ui.clicker[0] = active
+        if not active then clickerActive = false end
+    elseif id == 'shooting' then
+        shooting.aim[0] = active
+        shootingSave()
+    elseif id == 'rapidfire' then
+        ui.rapidFire[0] = active
+    elseif id == 'reload' then
+        -- С клавишей разрешение остаётся в настройках, галочка только ставит паузу.
+        if active or not keys.reload or #keys.reload == 0 then ui.reloadWeapon[0] = active end
+        ui.reloadPaused = not active
     end
     syncConfig()
     save()
@@ -8948,7 +9049,31 @@ local function applyDarkTheme()
     colors[c.SeparatorActive] = imgui.ImVec4(0.46, 0.61, 0.52, 1.00)
 end
 local themeApplied = false
-
+-- [UI / MAIN MENU / CATEGORY FILTER] Разделы главного меню.
+-- По умолчанию открывается Misc; отдельного раздела «Все» нет.
+ui.mainFunctionCategory = 'Misc'
+ui.mainFunctionCategoryMap = {
+    -- Misc
+    air = 'Misc', wall = 'Misc', clickwarp = 'Misc', fisheye = 'Misc',
+    mousemacros = 'Misc', climate = 'Misc', delstream = 'Misc',
+    scoreboard = 'Misc', ikick = 'Misc', crashme = 'Misc',
+    -- InCar
+    engine = 'InCar', flattires = 'InCar', protection = 'InCar',
+    collision = 'InCar', speed = 'InCar', flip = 'InCar',
+    softflip = 'InCar', jump = 'InCar', ramp = 'InCar',
+    quickexit = 'InCar', cutbrake = 'InCar', camera = 'InCar',
+    autopilot = 'InCar', trailer = 'InCar', antifine = 'InCar',
+    noprops = 'InCar', onehit = 'InCar', copchase = 'InCar',
+    carinfo = 'InCar', testdrive = 'InCar',
+    -- OnFoot
+    suicide = 'OnFoot', movement = 'OnFoot', autoclicker = 'OnFoot',
+    clearanim = 'OnFoot', antilomka = 'OnFoot', playerwatch = 'OnFoot',
+    minigameclicker = 'OnFoot', autobreak = 'OnFoot',
+    -- Weapon
+    shooting = 'Weapon', rapidfire = 'Weapon', reload = 'Weapon',
+    damager = 'Weapon'
+}
+ui.mainFunctionCategories = {'Misc', 'InCar', 'OnFoot', 'Weapon'}
 -- [UI / MAIN MENU / DRAW] Центральное меню и настройки каждой функции.
 imgui.OnFrame(
     function() return ui.show[0] end,
@@ -8965,51 +9090,131 @@ imgui.OnFrame(
         imgui.Separator()
 
         if menuPage == 'home' then
-            imgui.InputText('Поиск функции', functionSearchBuffer, ffi.sizeof(functionSearchBuffer))
+            -- Четыре плитки разделов с векторными иконками, без стороннего icon-font.
+            local categoryTiles = {
+                {name = 'Misc', icon = 'gear'},
+                {name = 'InCar', icon = 'car'},
+                {name = 'OnFoot', icon = 'person'},
+                {name = 'Weapon', icon = 'crosshair'}
+            }
+            local categorySpacing = imgui.GetStyle().ItemSpacing.x
+            local categoryWidth = (imgui.GetContentRegionAvail().x - categorySpacing * 3) / 4
+            local drawList = imgui.GetWindowDrawList()
+            local iconColor = 0xFFF2F5F3
+            for index, category in ipairs(categoryTiles) do
+                local isSelected = ui.mainFunctionCategory == category.name
+                if isSelected then
+                    imgui.PushStyleColor(imgui.Col.Button, imgui.ImVec4(0.24, 0.38, 0.31, 1.00))
+                    imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.29, 0.45, 0.36, 1.00))
+                    imgui.PushStyleColor(imgui.Col.ButtonActive, imgui.ImVec4(0.20, 0.33, 0.27, 1.00))
+                end
+                if imgui.Button('##category_' .. category.name, imgui.ImVec2(categoryWidth, 52)) then
+                    ui.mainFunctionCategory = category.name
+                end
+                local tileMin = imgui.GetItemRectMin()
+                local tileMax = imgui.GetItemRectMax()
+                local cx = (tileMin.x + tileMax.x) * 0.5
+                local iconY = tileMin.y + 14
+                local labelSize = imgui.CalcTextSize(category.name)
+                drawList:AddText(imgui.ImVec2(cx - labelSize.x * 0.5, tileMax.y - labelSize.y - 5), iconColor, category.name)
+
+                if category.icon == 'gear' then
+                    drawList:AddCircle(imgui.ImVec2(cx, iconY), 5.5, iconColor, 12, 1.6)
+                    drawList:AddCircle(imgui.ImVec2(cx, iconY), 2.0, iconColor, 8, 1.3)
+                    for a = 0, 7 do
+                        local angle = a * math.pi / 4
+                        drawList:AddLine(imgui.ImVec2(cx + math.cos(angle) * 7, iconY + math.sin(angle) * 7),
+                            imgui.ImVec2(cx + math.cos(angle) * 10, iconY + math.sin(angle) * 10), iconColor, 1.8)
+                    end
+                elseif category.icon == 'car' then
+                    drawList:AddRect(imgui.ImVec2(cx - 10, iconY - 3), imgui.ImVec2(cx + 10, iconY + 4), iconColor, 2, 0, 1.6)
+                    drawList:AddLine(imgui.ImVec2(cx - 7, iconY - 3), imgui.ImVec2(cx - 4, iconY - 7), iconColor, 1.6)
+                    drawList:AddLine(imgui.ImVec2(cx - 4, iconY - 7), imgui.ImVec2(cx + 5, iconY - 7), iconColor, 1.6)
+                    drawList:AddLine(imgui.ImVec2(cx + 5, iconY - 7), imgui.ImVec2(cx + 8, iconY - 3), iconColor, 1.6)
+                    drawList:AddCircleFilled(imgui.ImVec2(cx - 6, iconY + 5), 2.2, iconColor, 10)
+                    drawList:AddCircleFilled(imgui.ImVec2(cx + 6, iconY + 5), 2.2, iconColor, 10)
+                elseif category.icon == 'person' then
+                    drawList:AddCircle(imgui.ImVec2(cx, iconY - 5), 3.2, iconColor, 12, 1.6)
+                    drawList:AddLine(imgui.ImVec2(cx, iconY - 1), imgui.ImVec2(cx, iconY + 7), iconColor, 1.8)
+                    drawList:AddLine(imgui.ImVec2(cx, iconY + 1), imgui.ImVec2(cx - 6, iconY + 5), iconColor, 1.8)
+                    drawList:AddLine(imgui.ImVec2(cx, iconY + 1), imgui.ImVec2(cx + 6, iconY + 5), iconColor, 1.8)
+                    drawList:AddLine(imgui.ImVec2(cx, iconY + 7), imgui.ImVec2(cx - 5, iconY + 12), iconColor, 1.8)
+                    drawList:AddLine(imgui.ImVec2(cx, iconY + 7), imgui.ImVec2(cx + 5, iconY + 12), iconColor, 1.8)
+                else
+                    drawList:AddCircle(imgui.ImVec2(cx, iconY), 6, iconColor, 16, 1.5)
+                    drawList:AddCircle(imgui.ImVec2(cx, iconY), 2, iconColor, 10, 1.3)
+                    drawList:AddLine(imgui.ImVec2(cx - 11, iconY), imgui.ImVec2(cx - 4, iconY), iconColor, 1.5)
+                    drawList:AddLine(imgui.ImVec2(cx + 4, iconY), imgui.ImVec2(cx + 11, iconY), iconColor, 1.5)
+                    drawList:AddLine(imgui.ImVec2(cx, iconY - 11), imgui.ImVec2(cx, iconY - 4), iconColor, 1.5)
+                    drawList:AddLine(imgui.ImVec2(cx, iconY + 4), imgui.ImVec2(cx, iconY + 11), iconColor, 1.5)
+                end
+                if isSelected then imgui.PopStyleColor(3) end
+                if index < #categoryTiles then imgui.SameLine() end
+            end
+
+            -- Поиск выровнен по ширине кнопок функций (после колонки чекбоксов).
+            -- Когда запрос не пустой, поиск выполняется сразу по всем разделам.
+            local searchLabel = 'Поиск функции'
+            -- Поле поиска занимает всю внутреннюю ширину главного окна,
+            -- не резервируя место под чекбоксы строк функций.
+            local searchStyle = imgui.GetStyle()
+            local searchStartX = searchStyle.WindowPadding.x
+            local searchWidth = imgui.GetWindowWidth() - searchStyle.WindowPadding.x * 2
+            local searchLabelWidth = imgui.CalcTextSize(searchLabel).x
+            imgui.SetCursorPosX(searchStartX + math.max(0, (searchWidth - searchLabelWidth) * 0.5))
+            imgui.TextDisabled(searchLabel)
+            imgui.SetCursorPosX(searchStartX)
+            imgui.SetNextItemWidth(-1)
+            imgui.InputText('##functionSearch', functionSearchBuffer, ffi.sizeof(functionSearchBuffer))
             local functionQuery = searchLower(ffi.string(functionSearchBuffer))
+            -- Порядок элементов соответствует спискам категорий пользователя.
             local functionEntries = {
+                -- Misc
                 {'AirBrake', 'air', ui.air},
                 {'WallHack', 'wall', ui.wallhack},
                 {'ClickWarp', 'clickwarp', ui.clickWarp},
-                {'SpeedHack', 'speed', ui.speedHack},
-                {'NoCollision Car', 'collision', ui.noCollisionCar},
-                {'GM Car', 'protection', ui.god},
+                {'FishEye Effect', 'fisheye', ui.fishEye},
+                {'Макросы мыши', 'mousemacros'},
+                {'Погода и время', 'climate'},
+                {'Удаление из стрима', 'delstream', true},
+                {'Scoreboard', 'scoreboard', true},
+                {'Intentional Kick', 'ikick', true},
+                {'CrashMe', 'crashme', true},
+                -- InCar
                 {'Езда с выключенным двигателем', 'engine', ui.engineOff},
                 {'Езда с пробитыми шинами', 'flattires', ui.flatTires},
+                {'GM Car', 'protection', ui.god},
+                {'NoCollision Car', 'collision', ui.noCollisionCar},
+                {'SpeedHack', 'speed'},
                 {'Флип Car', 'flip', ui.activeFlip},
                 {'Беспалевный флип', 'softflip', ui.carFlip},
                 {'Jump Car', 'jump', ui.jump},
                 {'Ramp Car', 'ramp', ui.ramp},
                 {'Быстрый выход из авто', 'quickexit', ui.quickExit},
                 {'Fast тормоз в авто', 'cutbrake', ui.cutBrake},
-                {'Авиа пилот', 'autopilot'},
+                {'Камера Lock', 'camera', true},
+                {'Авиа пилот', 'autopilot', true},
                 {'Attach Trailer', 'trailer'},
                 {'Анти-штраф / Анти-CarSkill', 'antifine'},
-                {'Камера Lock', 'camera'},
+                {'No Fucking Props', 'noprops', ui.noProps},
+                {'OneHit Patch', 'onehit', true},
+                {'Car Uber Utility (CopChase)', 'copchase', true},
                 {'Car Info', 'carinfo', ui.carInfo},
                 {'Тест-драйв авто', 'testdrive'},
-                {'Car Uber Utility', 'copchase'},
-                {'No Fucking Props', 'noprops', ui.noProps},
-                {'OneHit Patch', 'onehit'},
-                {'FishEye Effect', 'fisheye', ui.fishEye},
-                {'Smooth / Trigger AimBot', 'shooting'},
-                {'RapidFire', 'rapidfire'},
-                {'Персонаж / Движение', 'movement'},
-                {'Быстрая смена оружия', 'reload'},
-                {'Damager', 'damager'},
+                -- OnFoot
                 {'Суицид', 'suicide'},
-                {'Анти-ломка', 'antilomka'},
-                {'Clear Anim / Anti-Freeze / Freeze', 'clearanim'},
-                {'Макросы мыши', 'mousemacros'},
+                {'Персонаж / Движение', 'movement'},
                 {'Автокликер Плюс', 'autoclicker'},
-                {'Автошар / Автовзлом авто', 'minigameclicker'},
-                {'Погода и время', 'climate'},
-                {'Удаление из стрима', 'delstream'},
+                {'Clear Anim / Anti-Freeze / Freeze', 'clearanim', true},
+                {'Анти-ломка', 'antilomka'},
                 {'Слежка + Bubble Chat', 'playerwatch'},
-                {'Scoreboard', 'scoreboard'},
+                {'Автошар / Автовзлом авто', 'minigameclicker', true},
                 {'AutoBreak — авторазрыв наручников', 'autobreak', addons.autoBreak.menuToggle},
-                {'Intentional Kick', 'ikick'},
-                {'CrashMe', 'crashme'}
+                -- Weapon
+                {'Smooth / Trigger AimBot', 'shooting', true},
+                {'RapidFire', 'rapidfire', true},
+                {'Быстрая смена оружия', 'reload', true},
+                {'Damager', 'damager'}
             }
             imgui.BeginChild('##mainFunctions', imgui.ImVec2(0, 490), true)
             local foundFunction = false
@@ -9019,7 +9224,11 @@ imgui.OnFrame(
                 ui.mainUnavailableToggle = imgui.new.bool(false)
             end
             for _, entry in ipairs(functionEntries) do
-                if functionQuery == '' or string.find(searchLower(entry[1]), functionQuery, 1, true) then
+                -- Без запроса показываем выбранную категорию; с запросом ищем глобально.
+                local categoryMatches = functionQuery ~= ''
+                    or ui.mainFunctionCategory == nil
+                    or ui.mainFunctionCategoryMap[entry[2]] == ui.mainFunctionCategory
+                if categoryMatches and (functionQuery == '' or string.find(searchLower(entry[1]), functionQuery, 1, true)) then
                     if entry[3] then
                         -- Отдельная галочка отражает фактическое состояние процесса,
                         -- а не cfg-переменную разрешения/настройки функции.
@@ -9616,7 +9825,7 @@ imgui.OnFrame(
         elseif menuPage == 'reload' then
             imgui.Text('БЫСТРАЯ СМЕНА ОРУЖИЯ')
             imgui.TextWrapped('По нажатию клавиши меняет оружие в руках на Desert Eagle и сразу возвращает обратно. Если в руках дигл, переключается на автомат / другое оружие и назад.')
-            imgui.Checkbox('Включить быструю смену оружия', ui.reloadWeapon)
+            if imgui.Checkbox('Включить быструю смену оружия', ui.reloadWeapon) then ui.reloadPaused = false end
             keyButton('Клавиша смены', 'reload')
             drawKeyActivationConditions('reload')
             imgui.SliderInt('Задержка возврата, мс', ui.swapDelay, 0, 500)
@@ -10684,14 +10893,35 @@ function frameUpdate.inputAndMovement()
     end
 
     if capture then
+        -- Пока ЛКМ зажата над меню, ImGui забирает клавиатуру и isKeyDown её не видит.
+        -- Только в этом случае дополнительно читаем клавиши напрямую из Windows.
+        local lmbHeld = inputKeyDown(0x01)
+        local function captureKeyDown(key)
+            if inputKeyDown(key) then return true end
+            return lmbHeld and key >= 0x08
+                and bit.band(tonumber(ffi.C.UT_GetAsyncKeyState(key)) or 0, 0x8000) ~= 0
+        end
         local anyDown = false
         for key = 1, 255 do
-            local down = isKeyDown(key)
-            if down then
-                anyDown = true
-                if not captureKeys[key] then captureKeys[key] = true; captureSawKey = true end
+            local down = captureKeyDown(key)
+            if down then anyDown = true end
+        end
+
+        -- Не записываем ЛКМ, которой пользователь нажал кнопку назначения.
+        -- Сначала ждём полного отпускания мыши/клавиатуры, затем начинаем захват.
+        if captureIgnoreUntilRelease then
+            if not anyDown then captureIgnoreUntilRelease = false end
+        else
+            for key = 1, 255 do
+                if captureKeyDown(key) then
+                    if not captureKeys[key] then
+                        captureKeys[key] = true
+                        captureSawKey = true
+                    end
+                end
             end
         end
+
         if captureSawKey and not anyDown then
             local bind = {}
             -- Windows reports generic modifier VKs together with side-specific VKs.
@@ -10712,10 +10942,15 @@ function frameUpdate.inputAndMovement()
             end
             if capture == 'wallhack' then wallhackWaitForRelease = true end
             keys[capture] = bind
+            -- Щелчок от отпущенной ЛКМ может дойти до меню чуть позже сохранения.
+            if captureKeys[0x01] and #bind > 1 then
+                keyPressedState.captureClickBlockedUntil = os.clock() + 0.25
+            end
             keyPressedState[capture] = false
             keyPressedState.blockedUntilRelease[capture] = nil
             syncConfig()
             capture, captureKeys, captureSawKey = nil, {}, false
+            captureIgnoreUntilRelease = false
         end
     end
 
@@ -10849,7 +11084,7 @@ function frameUpdate.features()
     end
 
     local swapPressed = keybindJustPressed("reload")
-    if swapPressed and ui.reloadWeapon[0] and not ui.show[0] then extra.swap(ui.swapDelay[0]) end
+    if swapPressed and ui.reloadWeapon[0] and not ui.reloadPaused and not ui.show[0] then extra.swap(ui.swapDelay[0]) end
     if ui.autoSwap[0] and not ui.show[0] then
         extra.autoSwap(ui.autoSwapFrom[0], ui.autoSwapTo[0], ui.autoSwapAmmo[0], ui.swapDelay[0])
     end
